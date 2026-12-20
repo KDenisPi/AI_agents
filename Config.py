@@ -75,7 +75,10 @@ class Config:
     ollama_backend_text_to_voice: str = "ollama"
     # Keep the tag - a bare name resolves to <name>:latest, which the server
     # does not have for llama3.1.
-    ollama_model_1: str = "llama3.1:8b"
+    # llama3.1-16k is llama3.1:8b with num_ctx 16384. OpenClaw's utilityModel
+    # is the same model, and Ollama keeps one runner per weights file - two
+    # names for it would reload that runner (~14s) every time callers switch.
+    ollama_model_1: str = "llama3.1-16k:latest"
     ollama_model_2: str = "qwen3.6"
     # Speech synthesis (text_to_voice.py). Must be an Orpheus-style model
     # that emits SNAC audio tokens - a general chat model returns prose and

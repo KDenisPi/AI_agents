@@ -4,7 +4,7 @@ docker rm iot-clickhouse-server
 docker rm ai-server
 docker rm wiki-server
 
-ollama run llama3.1:8b ""
+ollama run llama3.1-16k:latest ""
 ollama run qwen3.6:latest ""
 
 #from llama.cpp

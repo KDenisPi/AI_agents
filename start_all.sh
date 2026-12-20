@@ -180,14 +180,17 @@ fi
 # ai-server's /api/wiki, so it starts before both. agent/*.py imports
 # OllamaClient from ../AI_agents, so this repo is mounted beside the wiki
 # one (read-only - nothing there is the wiki's to write). Its log rotates
-# because the pipeline logs every row of every answer.
+# because the pipeline logs every row of every answer. Steps 0 and 1 use
+# llama3.1-16k, the model everything else here (and OpenClaw) uses: it is
+# llama3.1:8b's weights, and Ollama keeps one runner per weights file.
 start_container wiki-server \
     docker run -d --name wiki-server -u 1000:1000 -p 8200:8200 \
         --log-opt max-size=20m --log-opt max-file=3 \
         -v "$WIKI_DIR:/projects/wiki" \
         -v "$PROJECT_DIR:/projects/AI_agents:ro" \
         -v "$WIKI_DATA_DIR:/data:ro" \
-        wiki-server:latest python -u agent/wiki_service.py --db /data/run7/wiki.duckdb
+        wiki-server:latest python -u agent/wiki_service.py --db /data/run7/wiki.duckdb \
+            --model-grammar llama3.1-16k:latest --model1 llama3.1-16k:latest
 
 start_container mcp-server \
     docker run -v "$PROJECT_DIR:/app" -v "$PROJECT_DIR/logs:/app/logs:rw" \
