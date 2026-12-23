@@ -17,16 +17,51 @@ Usage:
 
     client = RawCompletionClient("http://192.168.1.57:8080", backend="llama-server")
     text = client.generate(prompt)
+
+    # Same call, with the token counts the server reported:
+    text, usage = client.generate_with_usage(prompt)
+    usage.prompt_tokens, usage.completion_tokens, usage.tokens_per_second
 """
 
 import logging
 import time
+from dataclasses import dataclass
 
 import requests
 
 logger = logging.getLogger("raw-completion")
 
 BACKENDS = ("ollama", "llama-server")
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """What one completion cost, as counted by the server itself. The same
+    fields whichever backend answered; seconds are the server's own compute
+    time, so they exclude the network and any wait for a free slot."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    prompt_seconds: float = 0.0
+    completion_seconds: float = 0.0
+    # Why generation ended, in the backend's own words. "limit" (llama-server)
+    # or "length" (Ollama) means it was cut off rather than finished.
+    stop_reason: str = ""
+    # The part of prompt_tokens actually computed; llama-server reuses what
+    # a slot still has cached, and prompt_seconds only covers the rest.
+    prompt_processed: int = 0
+
+    @property
+    def prompt_tokens_per_second(self) -> float:
+        return self.prompt_processed / self.prompt_seconds if self.prompt_seconds else 0.0
+
+    @property
+    def tokens_per_second(self) -> float:
+        return self.completion_tokens / self.completion_seconds if self.completion_seconds else 0.0
+
+    @property
+    def cut_off(self) -> bool:
+        return self.stop_reason in ("limit", "length")
 
 
 class RawCompletionClient:
@@ -54,15 +89,18 @@ class RawCompletionClient:
         self.keep_alive = keep_alive
 
     def generate(self, prompt: str) -> str:
+        return self.generate_with_usage(prompt)[0]
+
+    def generate_with_usage(self, prompt: str) -> tuple[str, TokenUsage]:
         start = time.perf_counter()
         ok = False
         try:
             if self.backend == "llama-server":
-                text = self._generate_llama_server(prompt)
+                result = self._generate_llama_server(prompt)
             else:
-                text = self._generate_ollama(prompt)
+                result = self._generate_ollama(prompt)
             ok = True
-            return text
+            return result
         finally:
             logger.log(
                 logging.INFO if ok else logging.WARNING,
@@ -71,7 +109,7 @@ class RawCompletionClient:
                 time.perf_counter() - start,
             )
 
-    def _generate_ollama(self, prompt: str) -> str:
+    def _generate_ollama(self, prompt: str) -> tuple[str, TokenUsage]:
         response = requests.post(
             f"{self.url}/api/generate",
             json={
@@ -87,9 +125,18 @@ class RawCompletionClient:
             timeout=self.timeout,
         )
         response.raise_for_status()
-        return response.json().get("response", "")
+        body = response.json()
+        # Durations are in nanoseconds.
+        return body.get("response", ""), TokenUsage(
+            prompt_tokens=body.get("prompt_eval_count", 0),
+            completion_tokens=body.get("eval_count", 0),
+            prompt_seconds=body.get("prompt_eval_duration", 0) / 1e9,
+            completion_seconds=body.get("eval_duration", 0) / 1e9,
+            stop_reason=body.get("done_reason", ""),
+            prompt_processed=body.get("prompt_eval_count", 0),
+        )
 
-    def _generate_llama_server(self, prompt: str) -> str:
+    def _generate_llama_server(self, prompt: str) -> tuple[str, TokenUsage]:
         # llama.cpp's own /completion, not the OpenAI-compatible
         # /v1/completions - it never applies a chat template (there is no
         # "raw" flag to set because there is nothing to opt out of).
@@ -99,4 +146,15 @@ class RawCompletionClient:
             timeout=self.timeout,
         )
         response.raise_for_status()
-        return response.json().get("content", "")
+        body = response.json()
+        timings = body.get("timings", {})
+        # tokens_evaluated is the whole prompt; timings.prompt_n would leave
+        # out whatever the slot still had cached from an earlier request.
+        return body.get("content", ""), TokenUsage(
+            prompt_tokens=body.get("tokens_evaluated", 0),
+            completion_tokens=body.get("tokens_predicted", 0),
+            prompt_seconds=timings.get("prompt_ms", 0) / 1e3,
+            completion_seconds=timings.get("predicted_ms", 0) / 1e3,
+            stop_reason=body.get("stop_type", ""),
+            prompt_processed=timings.get("prompt_n", 0),
+        )

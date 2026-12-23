@@ -29,6 +29,7 @@ import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -37,7 +38,7 @@ import numpy as np
 import torch
 from snac import SNAC
 
-from RawCompletionClient import BACKENDS, RawCompletionClient
+from RawCompletionClient import BACKENDS, RawCompletionClient, TokenUsage
 
 # oneDNN's AArch64 JIT backend (also named Xbyak) has a bug that mis-encodes
 # an immediate operand for some conv1d shapes on this CPU, crashing with
@@ -258,6 +259,26 @@ def _write_wav(path: Path, samples: np.ndarray) -> None:
         out.writeframes(pcm.tobytes())
 
 
+@dataclass(frozen=True)
+class ChunkUsage:
+    """Token cost of the one model request behind one chunk of text."""
+
+    text: str
+    usage: TokenUsage
+    # Generated tokens that became sound. The rest of
+    # usage.completion_tokens is control markers, plus any prose the model
+    # wandered into - generated and paid for, but never heard.
+    audio_tokens: int
+    # Wall-clock time of the request as seen from here.
+    seconds: float
+
+    @property
+    def wait_seconds(self) -> float:
+        """Time the server wasn't computing: queueing for a free slot, plus
+        the network."""
+        return max(0.0, self.seconds - self.usage.prompt_seconds - self.usage.completion_seconds)
+
+
 class TextToVoiceError(RuntimeError):
     """The model returned nothing that could be decoded into audio."""
 
@@ -365,18 +386,11 @@ class TextToVoice:
             )
         return removed
 
-    def _generate(self, text: str, voice: str) -> list[int]:
-        """SNAC codes for one chunk of text, straight from the model."""
-        prompt = build_prompt(text, voice)
-        raw = self._client.generate(prompt)
-
-        codes = parse_snac_tokens(raw)
-        if not codes:
-            raise TextToVoiceError(
-                f"{self.model} returned no usable SNAC tokens for {text[:60]!r} - "
-                "check that it is an Orpheus-style TTS model"
-            )
-        return codes
+    def _generate(self, text: str, voice: str) -> tuple[list[int], TokenUsage]:
+        """SNAC codes for one chunk of text, straight from the model, and
+        what they cost. The codes are empty if it produced no audio."""
+        raw, usage = self._client.generate_with_usage(build_prompt(text, voice))
+        return parse_snac_tokens(raw), usage
 
     def _decode(self, codes: list[int]) -> np.ndarray:
         with _vocoder_lock:
@@ -386,15 +400,26 @@ class TextToVoice:
         return audio.squeeze().float().cpu().numpy()
 
     def _generate_timed(
-        self, index: int, total: int, chunk: str, voice: str
+        self, index: int, total: int, chunk: str, voice: str, requests: list[ChunkUsage | None]
     ) -> tuple[list[int], float]:
         mark = time.perf_counter()
-        codes = self._generate(chunk, voice)
+        codes, usage = self._generate(chunk, voice)
         duration = time.perf_counter() - mark
+        # Recorded before the check below: a request that produced no audio
+        # still cost its tokens.
+        requests[index] = ChunkUsage(chunk, usage, len(codes), duration)
         logger.info(
-            "  chunk %d/%d (%d char(s)) -> %d token(s) in %.2fs generating",
-            index + 1, total, len(chunk), len(codes), duration,
+            "  chunk %d/%d (%d char(s)) -> %d prompt + %d generated token(s), "
+            "%d audio, stop=%s, in %.2fs generating (%.1f tok/s, %.2fs waiting)",
+            index + 1, total, len(chunk), usage.prompt_tokens, usage.completion_tokens,
+            len(codes), usage.stop_reason, duration, usage.tokens_per_second,
+            requests[index].wait_seconds,
         )
+        if not codes:
+            raise TextToVoiceError(
+                f"{self.model} returned no usable SNAC tokens for {chunk[:60]!r} - "
+                "check that it is an Orpheus-style TTS model"
+            )
         return codes, duration
 
     def synthesize(
@@ -421,7 +446,9 @@ class TextToVoice:
 
         Pass `stats` (an empty dict) to have it filled in with timing and
         token counts - useful for comparing concurrent calls against each
-        other. Left alone by default.
+        other. Left alone by default. "requests" holds one ChunkUsage per
+        chunk and is filled in even when synthesis fails, with None for any
+        request that never got an answer.
         """
         voice = voice or self.voice
         started = time.perf_counter()
@@ -441,10 +468,13 @@ class TextToVoice:
         # answers "how much model time did this cost", just not serially.
         workers = max(1, min(max_workers or self.max_workers, len(chunks)))
         count = len(chunks)
+        requests: list[ChunkUsage | None] = [None] * count
+        if stats is not None:
+            stats["requests"] = requests
         with ThreadPoolExecutor(max_workers=workers) as pool:
             generated = list(pool.map(
                 self._generate_timed,
-                range(count), [count] * count, chunks, [voice] * count,
+                range(count), [count] * count, chunks, [voice] * count, [requests] * count,
             ))
 
         segments, frames, generating, vocoding = [], 0, 0.0, 0.0
@@ -465,11 +495,15 @@ class TextToVoice:
 
         seconds = len(samples) / SAMPLE_RATE
         elapsed = time.perf_counter() - started
+        prompt_tokens = sum(r.usage.prompt_tokens for r in requests if r)
+        completion_tokens = sum(r.usage.completion_tokens for r in requests if r)
         logger.info(
-            "synthesize(%s, voice=%s) %d char(s) in %d chunk(s), %d frame(s) -> "
+            "synthesize(%s, voice=%s) %d char(s) in %d chunk(s), %d prompt + "
+            "%d generated token(s), %d frame(s) -> "
             "%.1fs of audio in %.2fs (%.1fx realtime, %.2fs generating, "
             "%.2fs vocoding on %s) -> %s",
-            self.model, voice, len(text), len(chunks), frames, seconds,
+            self.model, voice, len(text), len(chunks), prompt_tokens,
+            completion_tokens, frames, seconds,
             elapsed, seconds / elapsed if elapsed else 0, generating,
             vocoding, _vocoder()[1], path,
         )
@@ -478,6 +512,8 @@ class TextToVoice:
             stats.update(
                 chunks=len(chunks),
                 tokens=frames * TOKENS_PER_FRAME,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
                 audio_seconds=seconds,
                 elapsed=elapsed,
                 generating=generating,
