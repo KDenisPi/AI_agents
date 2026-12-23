@@ -312,10 +312,9 @@ class TextToVoice:
         # and at roughly 1.5 MB per 30s answer it would otherwise grow
         # without limit. 0 or less keeps everything.
         self.retention_hours = retention_hours
-        # Left empty by default so the model's own Modelfile settings apply -
-        # Orpheus ships tuned temperature/top_p/repeat_penalty values, and
-        # overriding them tends to make the audio worse, not better. Ollama
-        # only - see RawCompletionClient.
+        # Sampling options; callers pass Config.voice_options. Left empty,
+        # Ollama applies the tuned values in the model's Modelfile, but
+        # llama-server has no such thing and uses its generic defaults.
         # Generating even a short line takes far longer than a chat reply:
         # roughly 84 audio tokens per second of speech - hence the longer
         # default timeout than a chat call.
@@ -541,6 +540,7 @@ def _demo_run(index: int, config) -> tuple[int, Path | None, dict, float, str | 
         config.ollama_url_text_to_voice,
         config.ollama_model_text_to_voice,
         voice=config.ollama_voice,
+        options=config.voice_options,
         backend=config.ollama_backend_text_to_voice,
     )
     stats: dict = {}

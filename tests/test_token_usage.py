@@ -6,6 +6,7 @@ see examples/test_tts_tokens.py.
     docker exec ai-server python -m unittest discover -s tests -v
 """
 
+import os
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from Config import Config
 from RawCompletionClient import RawCompletionClient, TokenUsage
 from text_to_voice import CODEBOOK_SIZE, FIRST_AUDIO_TOKEN, ChunkUsage, TextToVoice, TextToVoiceError
 
@@ -57,6 +59,23 @@ class ClientUsage(unittest.TestCase):
         _, usage = self.ask("ollama", {"response": "hi"})
         self.assertEqual(usage, TokenUsage())
         self.assertEqual(usage.tokens_per_second, 0)
+
+
+class SamplingOptions(unittest.TestCase):
+    def sent(self, backend: str) -> dict:
+        with patch.dict(os.environ, {"VOICE_TEMPERATURE": "0.5", "VOICE_TOP_P": "", "VOICE_REPEAT_PENALTY": "1.3"}):
+            options = Config.from_env().voice_options
+        with patch("RawCompletionClient.requests.post") as post:
+            post.return_value.json.return_value = {}
+            RawCompletionClient("http://x", "m", backend=backend, options=options).generate("p")
+            return post.call_args.kwargs["json"]
+
+    def test_reach_both_backends(self):
+        # VOICE_TOP_P is blank, so it falls back to the default.
+        expected = {"temperature": 0.5, "top_p": 0.9, "repeat_penalty": 1.3}
+        self.assertEqual(self.sent("ollama")["options"], expected)
+        body = self.sent("llama-server")
+        self.assertEqual({k: body[k] for k in expected}, expected)
 
 
 class RequestTiming(unittest.TestCase):

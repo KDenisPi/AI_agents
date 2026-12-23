@@ -94,6 +94,7 @@ def main() -> int:
         config.ollama_model_text_to_voice,
         voice=args.voice or config.ollama_voice,
         output_dir=config.voice_output_dir,
+        options=config.voice_options,
         retention_hours=config.voice_retention_hours,
         max_workers=config.voice_max_workers,
         backend=config.ollama_backend_text_to_voice,
@@ -111,6 +112,7 @@ def main() -> int:
         return text, stats, None
 
     print(f"{tts.model} at {config.ollama_url_text_to_voice}, voice {tts.voice}, {args.parallel} at a time")
+    print(", ".join(f"{name} {value}" for name, value in config.voice_options.items()))
     jobs = list(enumerate((args.texts or TEXTS) * args.repeat, 1))
     requests, runs, failed = [], [], 0
     audio_seconds = vocoding = wall = 0.0

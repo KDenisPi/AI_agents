@@ -86,6 +86,13 @@ class Config:
     ollama_model_text_to_voice: str = "sematre/orpheus:ft-en-3b-q4_k_m" #"sematre/orpheus:en-3b"
     # One of text_to_voice.VOICES.
     ollama_voice: str = "tara"
+    # Sampling for speech, sent with every request: llama-server otherwise
+    # uses generic defaults with no repeat penalty, and Orpheus needs one of
+    # at least 1.1 to stay stable. These are the values Orpheus is packaged
+    # with for Ollama. Raising temperature or the penalty speeds speech up.
+    voice_temperature: float = 0.6
+    voice_top_p: float = 0.9
+    voice_repeat_penalty: float = 1.1
     # Where synthesized .wav files are written.
     voice_output_dir: str = "voice_output"
     # How long those files are kept. They are only useful until the client
@@ -174,6 +181,15 @@ class Config:
         self.ollama_url_2 = self.ollama_url_2 or self.ollama_url
         self.ollama_url_text_to_voice = self.ollama_url_text_to_voice or self.ollama_url
 
+    @property
+    def voice_options(self) -> dict[str, float]:
+        """TextToVoice's `options`. Ollama and llama-server share these names."""
+        return {
+            "temperature": self.voice_temperature,
+            "top_p": self.voice_top_p,
+            "repeat_penalty": self.voice_repeat_penalty,
+        }
+
     def configure_logging(self) -> None:
         """Set up the root logger from log_level/log_file. Call this once,
         from each entry point, right after Config.from_env() - library
@@ -211,6 +227,10 @@ class Config:
         def number(name: str, default: int) -> int:
             raw = os.getenv(name)
             return int(raw) if raw else default
+
+        def decimal(name: str, default: float) -> float:
+            raw = os.getenv(name)
+            return float(raw) if raw else default
 
         def flag(name: str, default: bool) -> bool:
             raw = os.getenv(name)
@@ -263,6 +283,9 @@ class Config:
                 "OLLAMA_MODEL_TEXT_TO_VOICE", defaults.ollama_model_text_to_voice
             ),
             ollama_voice=text("OLLAMA_VOICE", defaults.ollama_voice),
+            voice_temperature=decimal("VOICE_TEMPERATURE", defaults.voice_temperature),
+            voice_top_p=decimal("VOICE_TOP_P", defaults.voice_top_p),
+            voice_repeat_penalty=decimal("VOICE_REPEAT_PENALTY", defaults.voice_repeat_penalty),
             voice_output_dir=text("VOICE_OUTPUT_DIR", defaults.voice_output_dir),
             voice_retention_hours=number(
                 "VOICE_RETENTION_HOURS", defaults.voice_retention_hours
